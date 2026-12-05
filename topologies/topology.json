@@ -1,0 +1,30 @@
+{
+  "instances": [
+    { "id": "inst-a", "initialVersion": "v1", "drainMs": 400, "startMs": 600 },
+    { "id": "inst-b", "initialVersion": "v1", "drainMs": 400, "startMs": 600 },
+    { "id": "inst-c", "initialVersion": "v1", "drainMs": 400, "startMs": 600 },
+    { "id": "inst-d", "initialVersion": "v1", "drainMs": 400, "startMs": 600 },
+    { "id": "inst-e", "initialVersion": "v1", "drainMs": 400, "startMs": 600 },
+    { "id": "inst-f", "initialVersion": "v1", "drainMs": 400, "startMs": 600 }
+  ],
+  "entries": [
+    {
+      "id": "entry-orders",
+      "members": ["inst-a", "inst-b", "inst-c", "inst-d"],
+      "minAvailable": 3
+    },
+    {
+      "id": "entry-billing",
+      "members": ["inst-c", "inst-d", "inst-e", "inst-f"],
+      "minAvailable": 2
+    },
+    {
+      "id": "entry-search",
+      "members": ["inst-a", "inst-e"],
+      "minAvailable": 1
+    }
+  ],
+  "faults": {
+    "stuckStartInstances": ["inst-d"]
+  }
+}

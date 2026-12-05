@@ -1,0 +1,18 @@
+{
+  "name": "batch-release-tool",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "分批发布工具 + 可独立运行的本地查询服务夹具（零运行时依赖，SQLite/文件持久化之文件方案）",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json --noEmit && node --import tsx --test --test-reporter=spec test/*.test.ts",
+    "fixture": "tsx src/cli/relctl.ts fixture --topology topologies/topology.json --port 4730",
+    "relctl": "tsx src/cli/relctl.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
