@@ -7,6 +7,8 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsc -p tsconfig.json --noEmit && node --import tsx --test --test-reporter=spec test/*.test.ts",
+    "test:midrollback": "tsc -p tsconfig.json --noEmit && node --import tsx --test --test-reporter=spec test/rollback-midflight.test.ts",
+    "verify:midrollback": "bash scripts/verify-midrollback.sh",
     "fixture": "tsx src/cli/relctl.ts fixture --topology topologies/topology.json --port 4730",
     "relctl": "tsx src/cli/relctl.ts"
   },

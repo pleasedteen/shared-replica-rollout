@@ -37,8 +37,10 @@ src/
     engine.ts            调度引擎：门限、对账、暂停/继续/回退、崩溃接手
   cli/relctl.ts          运维命令行
 topologies/topology.json 带共享成员的入口拓扑 + 可复现的启动卡住故障
-test/                    14 个集成/端到端测试（node:test，零额外测试框架）
+test/                    16 个集成/端到端测试（node:test，零额外测试框架）
 scripts/demo.sh          一条命令的可复现演示（含故障注入与回退）
+scripts/verify-midrollback.sh
+                         一条命令验证“中途回退”修复（80 秒内，spec 可读输出）
 ```
 
 ## 3. 安装与测试
@@ -49,7 +51,18 @@ npm test
 ```
 
 `npm test` 先做严格 TypeScript 类型检查（含 `noUnusedLocals`），再用 Node 内置测试运行器
-执行全部 14 个用例，在普通开发机上约 **8~10 秒**完成（要求 80 秒内）。
+执行全部 16 个用例，在普通开发机上约 **11~13 秒**完成。
+
+只验证本次“发布中途回退”修复（启动卡住 × 就绪/回退相遇 × 受理后 worker 退出与接手）：
+
+```bash
+bash scripts/verify-midrollback.sh
+# 等价于：npm run verify:midrollback（或 npm run test:midrollback）
+```
+
+该命令先类型检查，再以 spec 报告运行 `test/rollback-midflight.test.ts` 的两个用例
+（进程内精确时序场景 + 真实 CLI 子进程场景），实测约 **12 秒**；脚本内置 70 秒
+测试超时与 80 秒总用时判定，输出末尾打印 `VERIFY_MIDROLLBACK_OK` 与总用时。
 
 ## 4. 启动与操作方式
 
@@ -156,3 +169,37 @@ worker 每个 tick（默认 250ms）都先读快照、再向夹具拉取全部�
 任务严格按运维给定的目标顺序排队；队首被门限挡住时，后续任务不插队，等待原因写明是
 并行额度还是哪个入口的余量不足。实例一旦停服，引擎会立即（同一轮）发起启动，启动不新增
 占用——它本就占着额度与余量，直到重新 `in_service` 才释放。
+
+## 8. 发布中途受理回退（卡住 / 在途启动与回退相遇）
+
+回退可能在发布尚未收敛时下达：有的目标已用新版接流（`done`），有的已摘流但还没恢复
+（`stopping/stopped/starting/stuck`，例如 `inst-d` 一直卡在 `stuck_starting`），
+还有的尚未开始（`queued`）。`rollback --no-wait` 在这种窗口下也必须立即受理，
+引擎在受理事务内按夹具真实状态做一次**回退归位**并落盘，worker 每个周期再幂等归位兜底：
+
+| 受理时任务状态 | 归位动作 | 第一次接流的版本 |
+| --- | --- | --- |
+| `queued`（尚未开始切换） | 直接置 `cancelled`，不发任何停/启请求 | 发布前版本（从未被改动） |
+| `done`（已用新版接流） | 置 `rollback_pending`，按门限重新摘流 | 再次启动后为各自 `fromVersion` |
+| `stopping`（停服排空中） | 并入 `rollback_stopping`，沿用同一次排空 | 恢复启动用 `fromVersion` |
+| `stopped`（已停服待启动） | 并入 `rollback_stopped`，立即以 `fromVersion` 启动 | `fromVersion` |
+| `starting` / `stuck`（重启在途，旧启动指向新版） | 并入 `rollback_starting`，调用夹具 `POST /instances/:id/retarget` 把**待生效版本**改回 `fromVersion`；**不重置重启计时、不重启进度** | 首次就绪即 `fromVersion` |
+
+夹具的 `retarget` 只改写 `desiredVersion`（仅允许 `starting/stuck_starting`），
+因此“沿用当前重启进度”是字面意义上的：在途定时器保持原 deadline，卡住实例在故障解除后
+也会用修正后的版本就绪。若归位/修正晚于就绪、实例已经以新版回到 `in_service`
+（“就绪与回退相遇”的竞态），对账与归位会把该任务改判为 `rollback_pending`，
+走一次受门限约束的重新摘流，绝不把新版误判成回退完成。
+
+所有回退停服（包括已新版实例的重新摘流）与正向发布使用同一套门限：全局并行重启上限
+`maxParallel`，以及候选所属每个入口的 `minAvailable`。卡住/在途实例在真正回到
+`in_service` 前持续占用额度与入口余量，所以当卡住成员把某入口余量占满时，其余回退
+摘流会明确等待（`status` 可见“回退等待：入口 … 停服后可用数将为 …”），故障解除、
+卡住实例以原版恢复后自动继续。
+
+受理归位随 `rollback_requested` 同一事务写入快照与事件日志（含 `rollback_adopted`、
+`task_cancelled`）。因此 `rollback --no-wait` 进程退出、乃至在途 worker 被 SIGTERM
+杀死后，新执行的 `worker` 只需读取“原发布状态 + 夹具真实状态”即可接手：被修正过
+待生效版本的实例会按原版接流，其余任务沿回退状态机收敛到 `rolled_back`。
+这条链路的确定性验证就是第 3 节的 `bash scripts/verify-midrollback.sh`
+（`test/rollback-midflight.test.ts`）。

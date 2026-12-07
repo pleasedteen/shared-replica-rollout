@@ -115,6 +115,17 @@ export class FixtureServer {
         sendJson(res, 200, publicView(inst));
         return;
       }
+      // POST /instances/:id/retarget  body: { version }
+      // 仅修正“正在进行的重启”下次就绪时生效的版本：不重置计时、不改状态/故障，
+      // 供回退受理时让已摘流但未恢复的实例第一次接流就回到发布前版本。
+      if (method === 'POST' && parts[2] === 'retarget' && parts.length === 3) {
+        const inst = this.requireInstance(parts[1]!);
+        const version = (body as { version?: string }).version;
+        if (!version) throw new HttpError(400, 'body.version 必填');
+        this.retargetVersion(inst, version);
+        sendJson(res, 200, publicView(inst));
+        return;
+      }
     }
 
     // GET /entries
@@ -219,6 +230,21 @@ export class FixtureServer {
     this.clearTimer(inst);
     inst.status = 'stuck_starting';
     inst.changedAt = Date.now();
+  }
+
+  /**
+   * 修正在途重启的待生效版本（回退受理用）。
+   * 与重新 POST /start 不同：不清计时器、不重启进度、不改变卡住故障状态，
+   * 实例沿用当前重启进度，只把“进入 in_service 后生效的版本”换掉。
+   */
+  private retargetVersion(inst: InternalInstance, version: string): void {
+    if (inst.status !== 'starting' && inst.status !== 'stuck_starting') {
+      throw new HttpError(
+        409,
+        `实例 ${inst.id} 当前状态 ${inst.status}，仅启动在途（starting/stuck_starting）可修正待生效版本`,
+      );
+    }
+    inst.desiredVersion = version;
   }
 
   private becomeInService(inst: InternalInstance): void {

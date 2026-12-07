@@ -340,28 +340,21 @@ export class Engine {
   ): Promise<void> {
     const occupying = () => state.tasks.filter((t) => OCCUPYING.has(t.status)).length;
 
-    // 2.1 已停服的实例立即发起启动（启动不新增占用，它本来就占着额度与余量）
-    for (const task of state.tasks) {
-      const inst = obsMap.get(task.instanceId);
-      if (!inst) continue;
-      if (task.status === 'stopped' && inst.status === 'stopped') {
-        await this.issueStart(task, state.targetVersion, 'starting', events);
-      } else if (task.status === 'rollback_stopped' && inst.status === 'stopped') {
-        await this.issueStart(task, task.fromVersion, 'rollback_starting', events);
-      }
-    }
-
     if (state.phase === 'rolling_back') {
-      // 2.2 回退：取消未开始的正向切换；已受影响的实例切回各自发布前版本
+      // 受理时已归位一次；每个周期再幂等归位，覆盖崩溃接手与“就绪/回退相遇”竞态
+      await this.adoptRollback(state, obsMap, events);
+
+      // 2.1r 已停服的回退任务立即以“各自发布前版本”发起启动（不新增占用）
       for (const task of state.tasks) {
-        if (task.status === 'queued') {
-          task.status = 'cancelled';
-          task.cancelledAt = Date.now();
-          task.waitingReason = undefined;
-          events.push({ at: Date.now(), type: 'task_cancelled', instanceId: task.instanceId });
+        const inst = obsMap.get(task.instanceId);
+        if (!inst) continue;
+        if (task.status === 'rollback_stopped' && inst.status === 'stopped') {
+          await this.issueStart(task, task.fromVersion, 'rollback_starting', events);
         }
       }
-      // 回退停服同样受全局并行上限和各入口最低可用数约束
+
+      // 2.2 回退：已用新版接流的实例重新摘流，停服同样受全局并行上限和
+      // 各入口最低可用数约束；未开始的目标已在归位时直接取消
       const pending = state.tasks.filter((t) => t.status === 'rollback_pending');
       for (const task of pending) {
         const inst = obsMap.get(task.instanceId);
@@ -380,7 +373,17 @@ export class Engine {
       return;
     }
 
-    // 2.3 正向发布：严格按排队顺序，队首被阻塞则本轮不发起新的停服
+    // 2.1 正向发布/暂停：已停服的实例立即以目标版本发起启动
+    // （启动不新增占用——它本就占着额度与余量，直到重新 in_service 才释放）
+    for (const task of state.tasks) {
+      const inst = obsMap.get(task.instanceId);
+      if (!inst) continue;
+      if (task.status === 'stopped' && inst.status === 'stopped') {
+        await this.issueStart(task, state.targetVersion, 'starting', events);
+      }
+    }
+
+    // 2.3 暂停：不再发起新的停服；已停服实例的恢复由上面的立即启动继续
     if (state.phase === 'paused') {
       for (const task of state.tasks) {
         if (task.status === 'queued') this.setWait(task, '发布已暂停，不再发起新的停服');
@@ -388,6 +391,7 @@ export class Engine {
       return;
     }
 
+    // 2.4 正向发布：严格按排队顺序，队首被阻塞则本轮不发起新的停服
     const queued = state.tasks.filter((t) => t.status === 'queued');
     for (let i = 0; i < queued.length; i++) {
       const task = queued[i]!;
@@ -551,18 +555,175 @@ export class Engine {
       state.rollbackRequested = true;
       state.pauseRequested = false;
       state.phase = 'rolling_back';
-      // 已正向完成的实例需要再停一次切回旧版本；其余在途实例由调度按状态接管
-      for (const task of state.tasks) {
-        if (task.status === 'done') task.status = 'rollback_pending';
-      }
+
+      // 受理时就按夹具真实状态完成“回退归位”并落盘：
+      //  - 尚未开始正向切换的目标直接取消；
+      //  - 已用新版接流（done）的转为 rollback_pending，稍后按门限重新摘流；
+      //  - 已摘流但未恢复（stopping/stopped/starting/stuck）的并入回退轨道，
+      //    沿用当前重启进度，并把第一次接流的版本修正为各自发布前版本。
+      // 这样即使 rollback --no-wait 后 worker 立刻退出，新 worker 也能依据
+      // 同一份快照 + 夹具状态接手并完成回退。
+      const observed = await this.client.listInstances();
+      const obsMap = new Map(observed.map((i) => [i.id, i]));
+      const events: DeploymentEvent[] = [];
+      await this.adoptRollback(state, obsMap, events);
+      for (const event of events) await this.store.appendEvent(event);
       await this.store.save(state, { at: Date.now(), type: 'rollback_requested' });
       return state;
     });
+  }
+
+  /**
+   * 回退归位（幂等）：把正向发布遗留的任务状态统一并入回退状态机。
+   * 在 rollback 受理时执行一次；worker 每个 rolling_back 周期再执行作为
+   * 崩溃接手/竞态兜底。已处于回退轨道或终态的任务保持不变。
+   */
+  private async adoptRollback(
+    state: DeploymentState,
+    obsMap: Map<string, FixtureInstance>,
+    events: DeploymentEvent[],
+  ): Promise<void> {
+    if (state.phase !== 'rolling_back') return;
+    const at = Date.now();
+
+    for (const task of state.tasks) {
+      const inst = obsMap.get(task.instanceId);
+      switch (task.status) {
+        case 'queued': {
+          task.status = 'cancelled';
+          task.cancelledAt = at;
+          task.waitingReason = undefined;
+          task.waitingReasonAt = undefined;
+          events.push({
+            at,
+            type: 'task_cancelled',
+            instanceId: task.instanceId,
+            message: '回退受理：尚未开始正向切换，直接取消',
+          });
+          break;
+        }
+        case 'done': {
+          // 已经以新版重新接流：必须再摘一次流，切回各自发布前版本
+          task.status = 'rollback_pending';
+          task.waitingReason = `已以新版 ${task.targetVersion} 接流，等待按并行上限与入口最低可用数重新摘流`;
+          task.waitingReasonAt = at;
+          events.push({
+            at,
+            type: 'rollback_adopted',
+            instanceId: task.instanceId,
+            message: `回退受理：新版已生效，将重新摘流回退到发布前版本 ${task.fromVersion}`,
+          });
+          break;
+        }
+        case 'stopping': {
+          // 正向停服排空与回退摘流是同一个动作，直接沿用
+          task.status = 'rollback_stopping';
+          this.noteAdoption(task, `回退受理：已摘流（停服排空中），沿用本次停服进度，恢复时回到 ${task.fromVersion}`);
+          events.push(adoptionEvent(task.instanceId, '正向停服在途，并入回退停服轨道'));
+          break;
+        }
+        case 'stopped': {
+          task.status = 'rollback_stopped';
+          this.noteAdoption(task, `回退受理：已停服，将以发布前版本 ${task.fromVersion} 启动`);
+          events.push(adoptionEvent(task.instanceId, '正向已停服，并入回退启动轨道'));
+          break;
+        }
+        case 'starting':
+        case 'stuck': {
+          // 已摘流、重启在途（之前的启动请求带的是新版）。
+          // 不重新停服、不重置重启计时：只把“下次就绪生效的版本”改回原版本。
+          if (inst?.status === 'stopped') {
+            // 启动请求实际未生效（崩溃边角）：走回退的正常启动补发
+            task.status = 'rollback_stopped';
+            this.noteAdoption(task, '夹具显示已停服，将以发布前版本发起回退启动');
+            events.push(adoptionEvent(task.instanceId, '在途任务对应实例已停服，改走回退启动'));
+          } else if (inst?.status === 'in_service') {
+            // 竞态：归位前重启已经就绪
+            if (inst.activeVersion === task.fromVersion) {
+              this.markRolledBackIfVersionMatches(task, inst, events);
+            } else {
+              task.status = 'rollback_pending';
+              this.setWait(task, `归位前已以新版 ${inst.activeVersion} 接流，需重新摘流回退到 ${task.fromVersion}`);
+              events.push(adoptionEvent(task.instanceId, '重启已按新版就绪，转为重新摘流回退'));
+            }
+          } else {
+            task.status = 'rollback_starting';
+            this.noteAdoption(task, `回退受理：沿用当前重启进度，第一次接流即使用发布前版本 ${task.fromVersion}`);
+            await this.ensurePendingVersion(task, inst, events);
+            events.push(adoptionEvent(task.instanceId, `在途重启并入回退，待生效版本修正为 ${task.fromVersion}`));
+          }
+          break;
+        }
+        case 'rollback_starting': {
+          // 竞态修复：修正版本晚于就绪、实例已以错误（新）版本在服时，
+          // 不能直接判回退完成，转为受门限约束的重新摘流。
+          if (inst?.status === 'in_service' && inst.activeVersion !== task.fromVersion) {
+            task.status = 'rollback_pending';
+            this.setWait(task, `实例已以 ${inst.activeVersion} 接流，按门限重新摘流回退到 ${task.fromVersion}`);
+            events.push(adoptionEvent(task.instanceId, '回退启动先以非原版本就绪，转为重新摘流'));
+          } else if (inst && (inst.status === 'starting' || inst.status === 'stuck_starting')) {
+            await this.ensurePendingVersion(task, inst, events);
+          }
+          break;
+        }
+        case 'rollback_stopped': {
+          if (inst?.status === 'in_service' && inst.activeVersion !== task.fromVersion) {
+            task.status = 'rollback_pending';
+            this.setWait(task, '等待启动窗口内实例已以非原版本在服，重新摘流回退');
+          }
+          break;
+        }
+        default:
+          // rollback_stopping / rollback_pending / rolled_back / cancelled：
+          // 由 reconcile 与调度继续推进，归位不重复处理。
+          break;
+      }
+    }
+  }
+
+  /** 把在途重启的待生效版本修正为任务的发布前版本；夹具侧不重置重启进度 */
+  private async ensurePendingVersion(
+    task: InstanceTask,
+    inst: FixtureInstance | undefined,
+    events: DeploymentEvent[],
+  ): Promise<void> {
+    if (!inst) return;
+    if (inst.status !== 'starting' && inst.status !== 'stuck_starting') return;
+    if (inst.desiredVersion === task.fromVersion) return;
+    try {
+      await this.client.retarget(task.instanceId, task.fromVersion);
+      events.push({
+        at: Date.now(),
+        type: 'rollback_adopted',
+        instanceId: task.instanceId,
+        message: `修正在途重启的待生效版本为 ${task.fromVersion}（不重置重启进度）`,
+        detail: { retarget: true, version: task.fromVersion },
+      });
+      task.waitingReason = `沿用当前重启进度，待生效版本已修正为发布前版本 ${task.fromVersion}`;
+      task.waitingReasonAt = Date.now();
+    } catch (err) {
+      if (err instanceof FixtureError && err.isConflict) {
+        // 状态恰好在请求间变化（可能已就绪）：下一周期对账 + 归位会改走重新摘流
+        task.waitingReason = `版本修正请求冲突（${err.message}），下一周期按夹具状态对账`;
+        task.waitingReasonAt = Date.now();
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private noteAdoption(task: InstanceTask, reason: string): void {
+    task.waitingReason = reason;
+    task.waitingReasonAt = Date.now();
   }
 }
 
 function observed(instanceId: string, message: string): DeploymentEvent {
   return { at: Date.now(), type: 'observed', instanceId, message };
+}
+
+function adoptionEvent(instanceId: string, message: string): DeploymentEvent {
+  return { at: Date.now(), type: 'rollback_adopted', instanceId, message };
 }
 
 export type { InstanceProgress };

@@ -81,6 +81,7 @@ export interface DeploymentEvent {
     | 'paused'
     | 'resumed'
     | 'rollback_requested'
+    | 'rollback_adopted'
     | 'task_rolled_back'
     | 'task_cancelled'
     | 'phase_change'

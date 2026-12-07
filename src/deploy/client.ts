@@ -39,6 +39,11 @@ export class FixtureClient {
     return this.call('POST', `/instances/${encodeURIComponent(id)}/start`, { version });
   }
 
+  /** 修正“在途重启”的待生效版本，不重置重启进度（回退受理时把版本改回发布前版本） */
+  retarget(id: string, version: string): Promise<FixtureInstance> {
+    return this.call('POST', `/instances/${encodeURIComponent(id)}/retarget`, { version });
+  }
+
   armStuck(id: string): Promise<FixtureInstance> {
     return this.call('POST', '/faults/stuck-start', { instanceId: id });
   }
